@@ -31,16 +31,34 @@ class SheetsStore {
     this.tz = 'UTC';
   }
 
-  async init() {
-    const meta = await this.api.getSpreadsheet();
-    this.tz = meta.timeZone || this.tz;
-    const sheets = meta.sheets || {};
-    for (const def of Object.values(this.schema)) {
-      if (!(def.sheet in sheets)) throw new Error(`Sheet "${def.sheet}" not found — run setup() in Apps Script first`);
+  /**
+   * Prepares the spreadsheet, so Apps Script is optional:
+   *  • creates missing sheets (data tables + Control) and (re)writes header rows;
+   *  • a Control sheet created here starts with active_backend = server (there is no Apps Script yet);
+   *  • optionally sets the spreadsheet time zone (BOT_TIMEZONE).
+   */
+  async init({ timeZone } = {}) {
+    let meta = await this.api.getSpreadsheet();
+    const requests = [];
+    const missing = Object.values(this.schema).map((d) => d.sheet).concat(this.controlSheet).filter((n) => !(n in meta.sheets));
+    missing.forEach((title) => requests.push({ addSheet: { properties: { title, gridProperties: { frozenRowCount: 1 } } } }));
+    if (timeZone && timeZone !== meta.timeZone) requests.push({ updateSpreadsheetProperties: { properties: { timeZone }, fields: 'timeZone' } });
+    if (requests.length) {
+      await this.api.batchUpdateSpreadsheet(requests);
+      meta = await this.api.getSpreadsheet();
     }
-    if (!(this.controlSheet in sheets)) throw new Error(`Sheet "${this.controlSheet}" not found — run setup() in Apps Script first`);
-    this.sheetIds = sheets;
-    return meta;
+    this.tz = meta.timeZone || this.tz;
+    this.sheetIds = meta.sheets;
+
+    const data = Object.values(this.schema).map((def) => ({ range: `${def.sheet}!A1:${colLetter(Object.keys(def.cols).length)}1`, values: [Object.keys(def.cols)] }));
+    if (missing.includes(this.controlSheet)) {
+      data.push({
+        range: `${this.controlSheet}!A1:B${this.controlKeys.length + 1}`,
+        values: [['key', 'value']].concat(this.controlKeys.map((k) => [k, k === 'active_backend' ? 'server' : k === 'epoch' ? 0 : ''])),
+      });
+    }
+    await this.api.batchUpdate(data);
+    return { created: missing };
   }
 
   /** Date format on all time columns (whole column), so serial numbers written by the server display as dates. */
@@ -58,7 +76,7 @@ class SheetsStore {
         });
       });
     }
-    if (requests.length) await this.api.formatCells(requests);
+    if (requests.length) await this.api.batchUpdateSpreadsheet(requests);
   }
 
   // ------------------------------ conversions ------------------------------
@@ -113,9 +131,8 @@ class SheetsStore {
 
   // ------------------------------ Data tables ------------------------------
 
-  /** Reads lists/chats/jobs from the sheet → {lists:[…], chats:[…], jobs:[…], rowCounts}. */
-  async importTables() {
-    const tables = ['lists', 'chats', 'jobs'];
+  /** Reads the state tables from the sheet → {<table>: rows, …, rowCounts}. */
+  async importTables(tables) {
     const ranges = tables.map((t) => `${this.schema[t].sheet}!A2:${colLetter(Object.keys(this.schema[t].cols).length)}`);
     const results = await this.api.batchGet(ranges);
     const out = { rowCounts: {} };
@@ -173,9 +190,11 @@ class SheetsStore {
  */
 function createGoogleApi(spreadsheetId, keyFile) {
   const { sheets, auth } = require('@googleapis/sheets');
+  const credentials = JSON.parse(require('fs').readFileSync(keyFile, 'utf8'));
+  if (credentials.type !== 'service_account') throw new Error(`${keyFile} is not a service account key (type: ${credentials.type})`);
   const client = sheets({
     version: 'v4',
-    auth: new auth.GoogleAuth({ keyFile, scopes: ['https://www.googleapis.com/auth/spreadsheets'] }),
+    auth: new auth.GoogleAuth({ credentials, scopes: ['https://www.googleapis.com/auth/spreadsheets'] }),
   });
   const ss = client.spreadsheets;
   return {
@@ -197,7 +216,7 @@ function createGoogleApi(spreadsheetId, keyFile) {
     async batchClear(ranges) {
       await ss.values.batchClear({ spreadsheetId, requestBody: { ranges } });
     },
-    async formatCells(requests) {
+    async batchUpdateSpreadsheet(requests) {
       await ss.batchUpdate({ spreadsheetId, requestBody: { requests } });
     },
     async append(range, values) {

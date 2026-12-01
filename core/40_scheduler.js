@@ -89,6 +89,14 @@ function* runJobE_(job, ctx, allJobs) {
     yield* notifyAdminsE_('⏹ Job #' + job.job_id + ' stopped: list "' + esc_(job.target) + '" no longer exists');
     return;
   }
+  const sender = jobPublishers_(job); // null = main bot
+  if (sender && sender.stop) {
+    job.status = 'stopped';
+    job.last_error = sender.stop;
+    saveJob_(job);
+    yield* notifyAdminsE_('⏹ Job #' + job.job_id + ' stopped: ' + esc_(sender.stop));
+    return;
+  }
 
   // Advance the schedule BEFORE sending (at-most-once): if the process dies mid-run,
   // nobody re-sends this slot — neither this backend nor the other one after a failover.
@@ -97,15 +105,22 @@ function* runJobE_(job, ctx, allJobs) {
   job.runs = runNo;
   job.last_run = now;
 
-  if (!chatIds.length) {
-    job.last_error = 'list is empty';
+  if (!chatIds.length || (sender && sender.skip)) {
+    const reason = sender && sender.skip ? sender.skip : 'list is empty';
+    if (reason !== job.last_error && sender && sender.skip) yield* notifyAdminsE_('⚠️ Job #' + job.job_id + ': slot skipped — ' + esc_(reason) + '. See /listpublishergroups');
+    job.last_error = reason;
     saveJob_(job);
     return;
   }
   saveJob_(job);
   yield* checkpointE_(); // server: persist the advanced schedule to the sheet before sending
 
-  const results = yield* sendToChatsE_(job, chatIds, function (oldId, newId) {
+  // Each chat gets the post once; with several publishers the chats are spread over them,
+  // rotating every run so the load is shared.
+  const assign = {};
+  if (sender) chatIds.forEach(function (id, i) { assign[id] = sender.pubs[(runNo - 1 + i) % sender.pubs.length]; });
+
+  const results = yield* sendToChatsE_(job, chatIds, assign, function (oldId, newId) {
     // group → supergroup: fix storage and this run's in-memory jobs, otherwise they'd overwrite the new ID
     migrateChatId_(oldId, newId);
     allJobs.forEach(function (j) { if (j.target_type === 'chat' && j.target === String(oldId)) j.target = String(newId); });
@@ -122,7 +137,7 @@ function* runJobE_(job, ctx, allJobs) {
     yield* notifyAdminsE_('⚠️ Job #' + job.job_id + ': not delivered to ' + failed.length + ' of ' + (failed.length + delivered) + ' chats\n' +
       failed.map(function (f) {
         const t = (ctx.byId[String(f.chatId)] || {}).title;
-        return '• ' + (t ? esc_(t) + ' ' : '') + '<code>' + f.chatId + '</code> — ' + esc_(f.error);
+        return '• ' + (t ? esc_(t) + ' ' : '') + '<code>' + f.chatId + '</code>' + (f.publisher ? ' via ' + esc_(f.publisher) : '') + ' — ' + esc_(f.error);
       }).join('\n') + '\n\nCheck permissions: /checkchats');
   }
   job.last_error = summary;
@@ -147,6 +162,7 @@ function writeLog_(job, runNo, results, ctx) {
       link: r.ok ? messageLink_(r.chatId, info.username, r.messageId) : '',
       status: r.ok ? 'ok' : (r.migratedTo ? 'migrated' : 'error'),
       error: r.error || '',
+      publisher: r.publisher || '',
     };
   }));
 }
@@ -171,30 +187,47 @@ function buildSendCall_(job, chatId) {
  * Sends to all chats in parallel batches, handling:
  *   429 Too Many Requests → wait retry_after and retry;
  *   migrate_to_chat_id    → group became a supergroup: onMigrate(old, new) and retry with the new ID.
- * Returns [{chatId, ok, messageId, error, migratedTo}]
+ * assign: {chatId → publisher row}; chats without an entry are sent by the main bot.
+ * Returns [{chatId, ok, messageId, error, migratedTo, publisher}]
  */
-function* sendToChatsE_(job, chatIds, onMigrate) {
+function* sendToChatsE_(job, chatIds, assign, onMigrate) {
   const out = [];
   let pending = chatIds.slice();
   for (let attempt = 0; attempt < 3 && pending.length; attempt++) {
     const retry = [];
     let wait = 0;
-    const resps = yield* tgBatchChunkedE_(pending.map(function (id) { return buildSendCall_(job, id); }));
+    // group the chats by sender, keeping the responses aligned with `pending`
+    const groups = {};
+    pending.forEach(function (id, k) {
+      const pub = assign[id];
+      const g = pub ? pub.publisher : '';
+      (groups[g] = groups[g] || { pub: pub, idx: [] }).idx.push(k);
+    });
+    const resps = new Array(pending.length);
+    const keys = Object.keys(groups);
+    for (let gi = 0; gi < keys.length; gi++) {
+      const g = groups[keys[gi]];
+      const calls = g.idx.map(function (k) { return buildSendCall_(job, pending[k]); });
+      const rs = g.pub ? yield* pubBatchChunkedE_(g.pub, calls) : yield* tgBatchChunkedE_(calls);
+      g.idx.forEach(function (k, j) { resps[k] = rs[j]; });
+    }
     resps.forEach(function (r, k) {
       const id = pending[k];
+      const pubKey = assign[id] ? assign[id].publisher : '';
       const params = r.parameters || {};
       if (r.ok) {
-        out.push({ chatId: id, ok: true, messageId: r.result && r.result.message_id });
+        out.push({ chatId: id, ok: true, messageId: r.result && r.result.message_id, publisher: pubKey });
       } else if (params.migrate_to_chat_id) {
         const nid = String(params.migrate_to_chat_id);
         onMigrate(id, nid);
-        out.push({ chatId: id, ok: false, migratedTo: nid, error: 'migrated → ' + nid });
+        if (assign[id]) assign[nid] = assign[id];
+        out.push({ chatId: id, ok: false, migratedTo: nid, error: 'migrated → ' + nid, publisher: pubKey });
         retry.push(nid);
       } else if (r.error_code === 429 && attempt < 2 && (params.retry_after || 1) <= CFG.MAX_RETRY_AFTER_S) {
         wait = Math.max(wait, params.retry_after || 1);
         retry.push(id);
       } else {
-        out.push({ chatId: id, ok: false, error: (r.error_code ? r.error_code + ' ' : '') + (r.description || 'unknown error') });
+        out.push({ chatId: id, ok: false, error: (r.error_code ? r.error_code + ' ' : '') + (r.description || 'unknown error'), publisher: pubKey });
       }
     });
     if (retry.length && wait) yield* sleepE_(wait * 1000);

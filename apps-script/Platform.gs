@@ -72,6 +72,11 @@ function gasEffect_(eff) {
     case 'checkpoint': return undefined; // Sheets *is* the storage here — nothing to flush
     case 'getControl': return readControl_();
     case 'handover': return gasHandover_(eff.to, eff.by);
+    case 'tgToken': return gasTgWithToken_(eff.token, eff.method, eff.payload);
+    // Publishers need secrets (tokens, sessions) that exist only on the server
+    case 'pubBatch': return eff.calls.map(function () { return { ok: false, error_code: 0, description: 'publishers post only from the server backend (/switch server)' }; });
+    case 'secret': throw new UserError('Publisher tokens and sessions are stored only on the server. Use <code>/switch server</code> first.');
+    case 'account': throw new UserError('User-account publishers work only on the server backend. Use <code>/switch server</code> first.');
     default: throw new Error('Unknown effect: ' + eff.t);
   }
 }
@@ -99,6 +104,14 @@ function gasTgBatch_(calls) {
   try { return UrlFetchApp.fetchAll(reqs).map(tgParse_); } catch (e) {
     // fetchAll fails as a whole on a network error — fall back to sequential requests
     return calls.map(function (c) { return gasTg_(c.method, c.payload); });
+  }
+}
+
+function gasTgWithToken_(token, method, payload) {
+  try {
+    return tgParse_(UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/' + method, tgParams_(payload)));
+  } catch (e) {
+    return { ok: false, error_code: 0, description: 'Network: ' + e.message };
   }
 }
 

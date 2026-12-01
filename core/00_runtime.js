@@ -11,8 +11,8 @@
  * them with a synchronous driver (UrlFetchApp), the server with an async driver (fetch).
  */
 
-const VERSION = '2.0.0';
-const RELEASE_DATE = '2026-11-24';
+const VERSION = '2.1.0';
+const RELEASE_DATE = '2026-12-01';
 
 const CFG = {
   DATE_FMT: 'dd.MM.yyyy HH:mm',
@@ -29,6 +29,8 @@ const CFG = {
   SERVER_ALIVE_MS: 90 * 1000,      // /switch server is allowed only if the heartbeat is fresher than this
   LEASE_MS: 3 * 60 * 1000,         // an active server stops itself if it can't reach the sheet this long
   FAILOVER_MS: 5 * 60 * 1000,      // Apps Script takes over if an active server is silent this long
+  // Publishers (see core/70_publishers.js)
+  ACCOUNT_SEND_DELAY_MS: 3000,     // pause between messages sent by one user account (flood protection)
 };
 
 /**
@@ -48,17 +50,31 @@ const SCHEMA = {
       job_id: 'num', status: 'str', kind: 'str', target_type: 'str', target: 'str', target_title: 'str',
       preview: 'str', payload: 'str', src_chat_id: 'str', src_msg_id: 'str', start: 'time', interval_min: 'num',
       end: 'time', mix_count: 'num', next_run: 'time', runs: 'num', last_run: 'time', last_error: 'str',
-      created_at: 'time', created_by: 'str',
+      created_at: 'time', created_by: 'str', publisher: 'str',
     },
   },
   log: {
     sheet: 'Log', key: 'time',
     cols: {
       time: 'time', job_id: 'num', run: 'num', target: 'str', chat_id: 'str', chat_title: 'str',
-      message_id: 'num', link: 'str', status: 'str', error: 'str', backend: 'str',
+      message_id: 'num', link: 'str', status: 'str', error: 'str', backend: 'str', publisher: 'str',
     },
   },
+  // Publishers: extra bots / user accounts that posts can be sent from. Secrets (bot tokens, account
+  // sessions) are NOT stored here — they live only in the server's SQLite.
+  publishers: {
+    sheet: 'Publishers', key: 'publisher',
+    cols: { publisher: 'str', tg_id: 'str', username: 'str', type: 'str', status: 'str', title: 'str', added_at: 'time' },
+  },
+  pgroups: { sheet: 'PublisherGroups', key: 'group_name', cols: { group_name: 'str', created_at: 'time' } },
+  pmembers: {
+    sheet: 'PublisherMembers', key: 'group_name',
+    cols: { group_name: 'str', publisher: 'str', status: 'str', added_at: 'time' },
+  },
 };
+
+/** Tables that hold state (mirrored/imported as a whole); the log is append-only. */
+const STATE_TABLES = Object.keys(SCHEMA).filter(function (t) { return t !== 'log'; });
 
 /** Control sheet: fixed key layout (row 2..N, column B) so both backends can address cells directly. */
 const CONTROL_SHEET = 'Control';
@@ -124,3 +140,14 @@ function* checkpointE_() { yield { t: 'checkpoint' }; }
 function* getControlE_() { return yield { t: 'getControl' }; }
 /** Hands Telegram ingress + scheduling over to another backend. Returns a status string. */
 function* handoverE_(to, by) { return yield { t: 'handover', to: to, by: by }; }
+/**
+ * Bot API calls executed as a publisher: {key, type, tg_id}. Bots use their own token,
+ * accounts are sent via MTProto. Same response shape as tgBatchE_. Server only.
+ */
+function* pubBatchE_(pub, calls) { return calls.length ? yield { t: 'pubBatch', pub: pub, calls: calls } : []; }
+/** Server-only secret store (bot tokens, account sessions). op: get | set | del */
+function* secretE_(op, key, value) { return yield { t: 'secret', op: op, key: key, value: value }; }
+/** User-account login and session management (server only). op: start | code | password | cancel | logout */
+function* accountE_(op, args) { return yield { t: 'account', op: op, args: args || {} }; }
+/** Bot API call with an arbitrary token (validating a publisher bot). */
+function* tgWithTokenE_(token, method, payload) { return yield { t: 'tgToken', token: token, method: method, payload: payload || {} }; }

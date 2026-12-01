@@ -13,6 +13,7 @@ const { DateTime } = require('../../server/node_modules/luxon');
 const ROOT = path.resolve(__dirname, '..', '..');
 const TZ = 'Europe/Kiev';
 const EPOCH_1899 = Date.UTC(1899, 11, 30);
+const MAIN_TOKEN = '999:XYZ';
 
 // ------------------------------- clock -------------------------------
 const clock = { now: Date.UTC(2026, 9, 20, 9, 0) }; // 20.10.2026 12:00 Kyiv
@@ -29,13 +30,19 @@ class FakeTelegram {
     this.pending = [];
     this.nextUpdateId = 1;
     this.gasDeliver = null;
+    this.bots = {};
+    this.deleted = [];
   }
   fail(code, desc, params) { return { ok: false, error_code: code, description: desc, parameters: params }; }
-  handle(method, p) {
-    this.calls.push({ method, ...p });
+  /** token: which bot makes the call (main bot by default); bots: {token → getMe result} */
+  handle(method, p, token = MAIN_TOKEN) {
+    this.calls.push({ method, ...p, via: token });
+    if (token !== MAIN_TOKEN && !this.bots[token]) return this.fail(401, 'Unauthorized');
     switch (method) {
+      case 'getMe': return token === MAIN_TOKEN ? { ok: true, result: { id: 999, is_bot: true, username: 'main_bot', first_name: 'Main' } } : { ok: true, result: this.bots[token] };
+      case 'deleteMessage': this.deleted.push(p.message_id); return { ok: true, result: true };
       case 'sendMessage': case 'copyMessage': {
-        this.sent.push({ method, ...p });
+        this.sent.push({ method, ...p, via: token === MAIN_TOKEN ? 'main' : '@' + this.bots[token].username });
         const c = this.chats[p.chat_id];
         if (this.migrate[p.chat_id]) return this.fail(400, 'Bad Request: group chat was upgraded to a supergroup chat', { migrate_to_chat_id: this.migrate[p.chat_id] });
         if (c && c.kicked) return this.fail(403, 'Forbidden: bot was kicked from the channel chat');
@@ -119,7 +126,7 @@ function createGas(world) {
     setSpreadsheetTimeZone() {}, getSheets: () => Object.values(store.sheets), deleteSheet() {},
   };
   const resp = (r) => ({ getContentText: () => JSON.stringify(r), getResponseCode: () => 200 });
-  const call = (url, params) => resp(tg.handle(url.split('/').pop(), JSON.parse(params.payload)));
+  const call = (url, params) => { const parts = url.split('/'); return resp(tg.handle(parts.pop(), JSON.parse(params.payload), parts.pop().replace(/^bot/, ''))); };
 
   const ctx = {
     console: { log() {}, warn() {}, error: (...a) => { ctx.__errors.push(a.join(' ')); if (process.env.SHOW_ERR) console.error('[gas]', ...a); } },
@@ -170,7 +177,7 @@ function createFakeSheetsApi(store, stats) {
   };
   const toApi = (v) => (v instanceof Date ? dateToSerial(v) : v);
   return {
-    async getSpreadsheet() { stats.calls++; const sheets = {}; Object.values(store.sheets).forEach((s) => { sheets[s.name] = s.id; }); return { timeZone: TZ, sheets }; },
+    async getSpreadsheet() { stats.calls++; const sheets = {}; Object.values(store.sheets).forEach((s) => { sheets[s.name] = s.id; }); return { timeZone: store.tz || TZ, sheets }; },
     async batchGet(ranges) {
       stats.calls++;
       if (stats.down) throw new Error('Sheets API unavailable');
@@ -209,9 +216,11 @@ function createFakeSheetsApi(store, stats) {
       const start = store.lastRow(p.sh) + 1;
       values.forEach((row, i) => row.forEach((v, j) => store.set(p.sh, start + i, j + 1, typeof v === 'number' && store.timeCols[p.name].has(j + 1) ? serialToDate(v) : v)));
     },
-    async formatCells(requests) {
+    async batchUpdateSpreadsheet(requests) {
       stats.calls++;
       requests.forEach((r) => {
+        if (r.addSheet) { store.add(r.addSheet.properties.title); return; }
+        if (r.updateSpreadsheetProperties) { store.tz = r.updateSpreadsheetProperties.properties.timeZone; return; }
         const name = Object.values(store.sheets).find((s) => s.id === r.repeatCell.range.sheetId).name;
         store.timeCols[name].add(r.repeatCell.range.startColumnIndex + 1);
       });
@@ -231,22 +240,71 @@ function createServer(world) {
   const api = createFakeSheetsApi(world.store, stats);
   const sheets = new SheetsStore(api, { SCHEMA: coreValue('SCHEMA'), CONTROL_SHEET: coreValue('CONTROL_SHEET'), CONTROL_KEYS: coreValue('CONTROL_KEYS') });
   const fetchImpl = async (url, opts) => {
-    const r = world.tg.handle(url.split('/').pop(), JSON.parse(opts.body));
+    const parts = url.split('/');
+    const r = world.tg.handle(parts.pop(), JSON.parse(opts.body), parts.pop().replace(/^bot/, ''));
     return { status: 200, text: async () => JSON.stringify(r) };
   };
-  const tg = createTelegram({ token: '999:XYZ', fetchImpl });
+  const tg = createTelegram({ token: MAIN_TOKEN, fetchImpl });
   const errors = [];
   const logger = { log() {}, error: (m) => { errors.push(m); if (process.env.SHOW_ERR) console.error('[server]', m); } };
   const backend = new Backend({
     db: new Db(':memory:', coreValue('SCHEMA')), sheets, tg, logger,
     secrets: { BOT_TOKEN: '999:XYZ', ADMIN_IDS: '42' },
     sleep: async (ms) => { clock.now += ms; },
+    tgFactory: (token) => createTelegram({ token, fetchImpl }),
+    accounts: world.accounts,
   });
   return { backend, sheets, stats, errors, async init() { await sheets.init(); } };
 }
 
+/**
+ * Fake user-account layer with the same interface as server/src/accounts.js.
+ * world.tg.users: {phone → {id, username, title, code, password?, chats: [chat ids it is in]}}
+ */
+class FakeAccounts {
+  constructor(tg) { this.tg = tg; this.pending = new Map(); this.loggedOut = []; this.enabled = true; }
+  async start({ chatId, phone, meta }) {
+    const u = this.tg.users[phone];
+    if (!u) return { error: 'PHONE_NUMBER_INVALID' };
+    this.pending.set(chatId, { u, meta, needPassword: false });
+    return { viaApp: true };
+  }
+  async code({ chatId, code }) {
+    const p = this.pending.get(chatId);
+    if (!p) return { error: 'no login in progress' };
+    if (code !== p.u.code) return { error: 'wrong code — send /code again' };
+    if (p.u.password) { p.needPassword = true; return { needPassword: true }; }
+    return this.finish(chatId, p);
+  }
+  async password({ chatId, password }) {
+    const p = this.pending.get(chatId);
+    if (!p || !p.needPassword) return { error: 'no password is expected now' };
+    if (password !== p.u.password) return { error: 'wrong password — send /password again' };
+    return this.finish(chatId, p);
+  }
+  finish(chatId, p) {
+    this.pending.delete(chatId);
+    return { done: true, session: 'session-of-' + p.u.id, meta: p.meta, me: { id: String(p.u.id), username: p.u.username, title: p.u.title } };
+  }
+  async cancel({ chatId }) { const had = this.pending.delete(chatId); return { cancelled: had }; }
+  async logout(args) { this.loggedOut.push(args.key || args.session); return {}; }
+  async sendBatch(pub, session, calls) {
+    const u = Object.values(this.tg.users).find((x) => 'session-of-' + x.id === session);
+    return calls.map((c) => {
+      if (!u) return { ok: false, error_code: 401, description: 'no session' };
+      if (c.method !== 'sendMessage') return { ok: false, error_code: 400, description: 'account publishers can send text posts only' };
+      if (!u.chats.includes(String(c.payload.chat_id))) return { ok: false, error_code: 403, description: 'NOT_A_MEMBER' };
+      this.tg.sent.push({ method: 'sendMessage', ...c.payload, via: '@' + u.username });
+      return { ok: true, result: { message_id: this.tg.sent.length + 100 } };
+    });
+  }
+  async close() {}
+}
+
 function createWorld(chats) {
   const world = { clock, store: new Store(), tg: new FakeTelegram(chats) };
+  world.tg.users = {};
+  world.accounts = new FakeAccounts(world.tg);
   world.gas = createGas(world);
   world.createServer = () => createServer(world);
   world.advance = (ms) => { clock.now += ms; };

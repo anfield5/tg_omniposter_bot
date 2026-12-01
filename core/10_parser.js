@@ -6,6 +6,7 @@
 const POST_FLAG_ALIASES = {
   list: 'list', chat: 'chat', start: 'start', end: 'end', mix: 'mix',
   regularity: 'regularity', reg: 'regularity', every: 'regularity',
+  publisher: 'publisher', pub: 'publisher', pgroup: 'pgroup', publishergroup: 'pgroup',
 };
 
 function pad2_(n) { return (n < 10 ? '0' : '') + n; }
@@ -90,7 +91,7 @@ function parsePostArgs_(raw, entities, nowMs) {
   const base = cm ? cm[0].length : 0;
   const body = raw.slice(base);
 
-  const re = /(^|\s)(?:--?|—|–)(list|chat|start|regularity|reg|every|end|mix)(?=\s|$)/gi;
+  const re = /(^|\s)(?:--?|—|–)(list|chat|start|regularity|reg|every|end|mix|publisher|pub|pgroup|publishergroup)(?=\s|$)/gi;
   const marks = [];
   let m;
   while ((m = re.exec(body))) {
@@ -117,6 +118,7 @@ function parsePostArgs_(raw, entities, nowMs) {
   }
   if (flags.list !== undefined && flags.chat !== undefined) throw new UserError('Use only one of <code>-list</code> or <code>-chat</code>');
   if (flags.regularity && flags.mix) throw new UserError('<code>-regularity</code> and <code>-mix</code> are mutually exclusive');
+  if (flags.publisher && flags.pgroup) throw new UserError('Use only one of <code>-publisher</code> or <code>-pgroup</code>');
 
   const start = flags.start ? parseDateTime_(flags.start) : { ms: nowMs, now: true };
   if (start.now) start.ms = nowMs;
@@ -149,7 +151,29 @@ function parsePostArgs_(raw, entities, nowMs) {
     interval: interval,
     mixCount: mixCount,
     endMs: endMs,
+    publisher: flags.publisher ? { type: 'pub', value: flags.publisher } : flags.pgroup ? { type: 'grp', value: flags.pgroup } : null,
   };
+}
+
+/**
+ * Generic "positional + -flags" parser for management commands.
+ *   parseFlags_('@bot -g news -a passive', {g: 'group', group: 'group', a: 'activity'})
+ *   → {positional: ['@bot'], flags: {group: 'news', activity: 'passive'}}
+ * A flag takes the next token as its value; unknown flags are an error.
+ */
+function parseFlags_(args, aliases) {
+  const tokens = String(args || '').trim().split(/\s+/).filter(Boolean);
+  const out = { positional: [], flags: {} };
+  for (let i = 0; i < tokens.length; i++) {
+    const m = tokens[i].match(/^(?:--?|—|–)([A-Za-z]+)$/);
+    if (!m) { out.positional.push(tokens[i]); continue; }
+    const name = aliases[m[1].toLowerCase()];
+    if (!name) throw new UserError('Unknown flag <code>' + esc_(tokens[i]) + '</code>');
+    if (i + 1 >= tokens.length || /^(?:--?|—|–)[A-Za-z]+$/.test(tokens[i + 1])) throw new UserError('Flag <code>' + esc_(tokens[i]) + '</code> has no value');
+    if (out.flags[name] !== undefined) throw new UserError('Flag <code>' + esc_(tokens[i]) + '</code> is specified twice');
+    out.flags[name] = tokens[++i];
+  }
+  return out;
 }
 
 /**

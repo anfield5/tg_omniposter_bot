@@ -1,6 +1,6 @@
 {
   "name": "tg-post-bot-server",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "Server backend of the Telegram autopost bot (Node.js + SQLite, mirrored to Google Sheets)",
   "main": "src/index.js",
@@ -13,6 +13,8 @@
   "dependencies": {
     "@googleapis/sheets": "18.1.1",
     "better-sqlite3": "12.11.1",
-    "luxon": "3.7.2"
+    "luxon": "3.7.2",
+    "telegram": "2.26.22",
+    "big-integer": "1.6.52"
   }
 }

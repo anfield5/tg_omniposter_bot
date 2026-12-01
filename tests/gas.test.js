@@ -238,7 +238,7 @@ t('one-time post: delivery summary in notification', () => {
   assert.match(adm[0].text, /delivered 2 of 2/);
 });
 t('no internal errors', () => { assert.deepEqual(env0.ctx.__errors, []); });
-t('/version', () => { const e = makeEnv({ tg: { chats: chats() } }); assert.match(e.cmd('/version'), /v2\.0\.0/); });
+t('/version', () => { const e = makeEnv({ tg: { chats: chats() } }); assert.match(e.cmd('/version'), /v2\.1\.0/); });
 t('upgrade from 1.0.0: existing sheets keep working, Log header gets the backend column', () => {
   const { createWorld: cw } = require('./lib/world');
   const w = cw(chats());

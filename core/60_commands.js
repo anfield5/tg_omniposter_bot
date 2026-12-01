@@ -11,6 +11,9 @@ function getCommands_() {
     addchat: cmdAddChatE_, removechat: cmdRemoveChatE_, checkchats: cmdCheckChatsE_,
     post: cmdPostE_, jobs: cmdJobsE_, stopjob: cmdStopJobE_, pausejob: cmdPauseJobE_, resumejob: cmdResumeJobE_,
     switch: cmdSwitchE_, status: cmdStatusE_, version: cmdVersionE_,
+    addpublisher: cmdAddPublisherE_, editpublisher: cmdEditPublisherE_, removepublisher: cmdRemovePublisherE_,
+    listpublishers: cmdListPublishersE_, addpublishergroup: cmdAddPGroupE_, removepublishergroup: cmdRemovePGroupE_,
+    listpublishergroups: cmdListPGroupsE_, code: cmdCodeE_, password: cmdPasswordE_, cancel: cmdCancelE_,
   };
 }
 
@@ -27,6 +30,13 @@ const BOT_COMMANDS = [
   { command: 'pausejob', description: 'Pause a job' },
   { command: 'resumejob', description: 'Resume a job' },
   { command: 'stopjob', description: 'Stop a job' },
+  { command: 'listpublishers', description: 'Publishers (bots/accounts)' },
+  { command: 'addpublisher', description: 'Add a publisher bot/account' },
+  { command: 'editpublisher', description: 'Publisher group / activity' },
+  { command: 'removepublisher', description: 'Delete a publisher' },
+  { command: 'listpublishergroups', description: 'Publisher groups' },
+  { command: 'addpublishergroup', description: 'Create a publisher group' },
+  { command: 'removepublishergroup', description: 'Delete a publisher group' },
   { command: 'status', description: 'Active backend and health' },
   { command: 'switch', description: 'Switch backend: gas | server' },
   { command: 'version', description: 'Bot version' },
@@ -87,6 +97,16 @@ function* cmdHelpE_(msg) {
     '• <code>-mix X in N</code>: first post to all chats, then every X to N random chats',
     '• text formatting (bold, links…) is preserved',
     '• photo/video: send media with the caption <code>/post text -list …</code> or reply <code>/post -list …</code> to any message',
+    '',
+    '• from other bots/accounts: <code>-publisher @name</code> or <code>-pgroup group</code> (chats are spread over the group\'s active publishers)',
+    '',
+    '<b>🧑‍💼 Publishers</b>',
+    '/addpublisher <i>@bot</i> <code>-token 123:ABC</code> <i>[-g group] [-a active|passive]</i> — add a bot (message is deleted)',
+    '/addpublisher <i>@account</i> <code>-type account -phone +380…</code> — add a user account (then /code, /password)',
+    '/editpublisher <i>@name</i> <code>-a active|passive</code> · <code>-g group [-a …]</code> · <code>-ungroup group</code>',
+    '/removepublisher <i>@name</i> — delete it and its group memberships',
+    '/listpublishers — all publishers, type, groups, activity',
+    '/addpublishergroup <i>name</i>, /removepublishergroup <i>name</i>, /listpublishergroups',
     '',
     '<b>⏱ Jobs</b>',
     '/jobs — active jobs',
@@ -304,6 +324,8 @@ function* cmdPostE_(msg) {
     chatsCount = 1;
   }
 
+  const pubInfo = resolvePostPublisher_(p.publisher, kind);
+
   const job = withLock_(function () {
     if (p.target.type === 'list') requireList_(target);
     const row = {
@@ -315,6 +337,7 @@ function* cmdPostE_(msg) {
       start: p.startMs, interval_min: p.interval || null, end: p.endMs || null,
       mix_count: p.mixCount || null, next_run: p.startMs, runs: 0,
       last_run: null, last_error: '', created_at: Date.now(), created_by: String(msg.from.id),
+      publisher: pubInfo ? pubInfo.field : '',
     };
     insert_('jobs', [row]);
     invalidateSchedule_();
@@ -329,6 +352,10 @@ function* cmdPostE_(msg) {
       : 'chat <b>' + esc_(targetTitle) + '</b> <code>' + target + '</code>'),
     'First post: ' + (p.startNow ? 'within a minute' : fmtDate_(p.startMs)) + (p.mixCount ? ' — to all chats' : ''),
   ];
+  if (pubInfo) {
+    lines.push('From: ' + pubInfo.label);
+    pubInfo.warnings.forEach(function (w) { lines.push('⚠️ ' + w); });
+  }
   if (p.mixCount) lines.push('Then every ' + fmtInterval_(p.interval) + ' to ' + p.mixCount + ' random chat(s)' + until);
   else if (p.interval) lines.push('Repeat: every ' + fmtInterval_(p.interval) + until);
   else lines.push('One-time post');
@@ -345,10 +372,11 @@ function* cmdPostE_(msg) {
 function describeJob_(j) {
   const icon = { active: '▶️', paused: '⏸', done: '✅', stopped: '⏹' }[j.status] || '•';
   const where = j.target_type === 'list' ? 'list ' + esc_(j.target) : 'chat ' + esc_(j.target_title || j.target);
+  const from = j.publisher ? ' · from ' + esc_(j.publisher.replace(/^pub:/, '').replace(/^grp:/, 'group ')) : '';
   const sched = j.mix_count
     ? 'mix every ' + fmtInterval_(j.interval_min) + ' to ' + j.mix_count
     : j.interval_min ? 'every ' + fmtInterval_(j.interval_min) : 'one-time';
-  return icon + ' <b>#' + j.job_id + '</b> · ' + where + ' · ' + sched + (j.end ? ' until ' + fmtDate_(j.end) : '') +
+  return icon + ' <b>#' + j.job_id + '</b> · ' + where + ' · ' + sched + (j.end ? ' until ' + fmtDate_(j.end) : '') + from +
     '\n   "' + esc_(j.preview) + '"' +
     '\n   next: ' + (j.next_run ? fmtDate_(j.next_run) : '—') + ' · sent: ' + j.runs +
     (j.last_error ? '\n   ⚠️ ' + esc_(String(j.last_error).slice(0, 150)) : '');

@@ -2,6 +2,37 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [SemVer](https://semver.org/).
 
+## [2.1.0] — 2026-12-01
+
+Publishers: posts can be sent by other bots and by your own user accounts. The server no longer needs Apps Script.
+
+### Added
+- **Publisher registry**:
+  - `/addpublisher` — add a bot (`-token`) or a user account (`-type account -phone`, then `/code`, `/password`, `/cancel`);
+  - `/editpublisher` — `-a active|passive` globally, `-g group [-a …]` per group, `-ungroup group`;
+  - `/removepublisher`, `/listpublishers`;
+  - `/addpublishergroup`, `/removepublishergroup`, `/listpublishergroups`.
+  - One publisher can be in many groups with a different status in each, and it posts for a group only when active both globally and in that group.
+- **`/post -publisher @name` and `/post -pgroup group`**: each chat gets the post once. Chats are spread over the active publishers, with rotation between runs. Slots without active publishers are skipped with a notice, and jobs stop when their publisher or group is deleted.
+- **Bot publishers**: the token is validated with `getMe` and must match the named bot. The message with the token is deleted at once, and the token is stored only in the server's SQLite.
+- **Account publishers** (GramJS/MTProto, server only):
+  - login in the bot chat, with code and 2FA password messages deleted;
+  - session stored only on the server and terminated on removal;
+  - text posts only, only to chats the account is already in;
+  - paced sending (3 s), `FLOOD_WAIT` respected;
+  - needs `TG_API_ID`/`TG_API_HASH`.
+- New sheets `Publishers`, `PublisherGroups`, `PublisherMembers` (no secrets); a `publisher` column at the end of `Jobs` and `Log`.
+- **Server without Apps Script**: the server creates missing sheets, writes header rows, and starts active when it creates the `Control` sheet itself. `BOT_TIMEZONE` sets the sheet time zone.
+- Tests for publishers and the account adapter (42 tests in total).
+
+### Changed
+- Google credentials are loaded as an object (no more `keyFilename is deprecated` warning). A non–service-account JSON is rejected with a clear error.
+- Server state tables are imported and mirrored generically (all non-log tables).
+
+### Upgrading from 2.0.0
+- **Server:** `git pull && docker compose up -d --build`. The new sheets are created automatically. For account publishers, add `TG_API_ID` and `TG_API_HASH` to `server/.env`.
+- **Apps Script (if used):** `npm run push:gas`, run `setup()`, then create a new web-app version.
+
 ## [2.0.0] — 2026-11-24
 
 Two interchangeable backends (Apps Script and a Node.js server) with switching via bot commands.

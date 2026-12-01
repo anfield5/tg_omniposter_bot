@@ -1,6 +1,6 @@
 # Telegram Autopost Bot
 
-**Version 2.0.0** · [Changelog](CHANGELOG.md)
+**Version 2.1.0** · [Changelog](CHANGELOG.md)
 
 A Telegram bot that publishes scheduled posts to lists of channels and groups. It has **two interchangeable backends** that share one codebase, one bot token, and one Google Sheet:
 
@@ -10,6 +10,10 @@ A Telegram bot that publishes scheduled posts to lists of channels and groups. I
 | **Server** (`server`) | your VPS (Docker) | SQLite, mirrored to the Google Sheet | long polling |
 
 Only one backend is active at a time. You move the bot between them with **`/switch server`** and **`/switch gas`**, and lists, chats, jobs and schedules follow along. If the active server goes silent, Apps Script **takes over automatically**.
+
+Apps Script is optional: the server can run alone. It creates the sheets itself and starts as the active backend.
+
+Posts can also be sent by **publishers**: other bots (by token) or your own user accounts (logged in through the bot), organised in publisher groups.
 
 ## Architecture
 
@@ -70,6 +74,19 @@ docker-compose.yml   runs the server
 
 /jobs, /pausejob 3, /resumejob 3, /stopjob 3
 
+/addpublisher @promo_bot -token 123:ABC [-g group] [-a active|passive]   — add a bot (token message is deleted)
+/addpublisher @myaccount -type account -phone +380XXXXXXXXX [-g group]  — add a user account, then:
+/code 1 2 3 4 5   /password 2FA_PASSWORD   /cancel                       — finish or cancel the login
+/editpublisher @name -a active|passive          — global status (passive = never posts)
+/editpublisher @name -g group [-a active|passive] — add to a group / set its status in that group
+/editpublisher @name -ungroup group             — remove from a group
+/removepublisher @name                          — delete it and all its memberships
+/listpublishers                                 — type, global status, groups with per-group status
+/addpublishergroup name, /removepublishergroup name (publishers are kept), /listpublishergroups
+
+/post text -list news -pgroup promo             — send via the group's active publishers
+/post text -chat -100123 -publisher @promo_bot  — send via one publisher
+
 /status                               — active backend, server health, counts
 /switch server | /switch gas          — move the bot between backends
 /version, /help
@@ -86,6 +103,13 @@ docker-compose.yml   runs the server
 - **Media:** send media with the caption `/post … -list …`, or reply `/post -list …` to any message.
 - Flags also accept "—" (iOS turns `--` into an em dash).
 
+**Publishers:**
+- **Who posts:** a publisher posts for a group only when it is active **globally and in that group**. One publisher can be in many groups with a different status in each.
+- **Distribution:** with `-pgroup`, every chat gets the post **once**. Chats are spread over the group's active publishers, and the starting publisher rotates every run, so the load is shared. If none is active, the slot is skipped and you get a notice.
+- **Bots:** need the bot's token. Your message with it is deleted at once, and the token is stored only in the server's SQLite, never in the sheet. Add the publisher bot to its chats (in channels: admin with "Post messages").
+- **Accounts:** log in with phone → `/code` (send it **with spaces**, otherwise Telegram cancels a code shared in a chat) → `/password` for 2FA. Messages with codes and passwords are deleted. The session is stored only on the server. Accounts post **text only**, only to chats they are already members of, one message every 3 s, and they stop on `FLOOD_WAIT`. This needs `TG_API_ID`/`TG_API_HASH` from https://my.telegram.org. Automated posting from user accounts can get them limited by Telegram, so use your own accounts in your own chats.
+- **Backends:** publishers post only while the **server** backend is active. Apps Script can view and edit the registry, but has no secrets.
+
 **Bot permissions:**
 - **Channel:** the bot must be an admin with the "Post messages" right.
 - **Group:** a regular member is enough if members can send messages.
@@ -94,7 +118,9 @@ docker-compose.yml   runs the server
 
 ## Setup
 
-### 1. Apps Script backend (required: it owns the sheet and is the fallback)
+### 1. Apps Script backend (optional: the free fallback)
+
+Skip this section if you only want the server. The server creates the sheets itself, starts as the active backend, and `/switch gas` simply stays unavailable.
 
 1. Create the bot in @BotFather and copy the token.
 2. Create a Google Sheet → **Extensions → Apps Script**. Copy the **Script ID** (Project Settings).
@@ -120,15 +146,15 @@ docker-compose.yml   runs the server
 2. **VPS** with Docker (any provider; 1 vCPU / 1 GB RAM is plenty):
    ```bash
    git clone https://github.com/<you>/tg_post_bot.git && cd tg_post_bot
-   cp server/.env.example server/.env        # BOT_TOKEN, ADMIN_IDS, SPREADSHEET_ID
+   cp server/.env.example server/.env        # BOT_TOKEN, ADMIN_IDS, SPREADSHEET_ID (+ BOT_TIMEZONE, TG_API_ID/HASH)
    nano server/.env
    # upload the key as server/credentials.json, then make it readable for the container user:
    chmod 644 server/credentials.json
    docker compose up -d --build
-   docker compose logs -f                    # "tg-post-bot server v2.0.0, time zone Europe/Kiev"
+   docker compose logs -f                    # "tg-post-bot server v2.1.0, time zone Europe/Kiev"
    ```
-   The server starts **passive**: it only writes heartbeats. `/status` should now show *Server: 🟢 online*.
-3. Send **`/switch server`**. The server confirms in chat when it has taken over.
+   - **If Apps Script is set up**, the server starts **passive** and only writes heartbeats. `/status` should show *Server: 🟢 online*; then send **`/switch server`**.
+   - **Without Apps Script**, the server creates the missing sheets, marks itself active and confirms in chat right away.
 
 ## Updating
 
@@ -165,4 +191,4 @@ npm install
 npm test     # Apps Script backend + server + switching/failover scenarios
 ```
 
-The suite runs the real code against a fake Telegram and a fake Google Sheet, which both backends share in-process.
+The suite runs the real code against a fake Telegram, a fake Google Sheet and fake user accounts, which both backends share in-process. It covers the Apps Script backend, the server, switching and failover, and publishers (42 tests).

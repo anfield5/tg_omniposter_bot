@@ -69,10 +69,13 @@ class Db {
     if (table !== 'log') this.dirty.add(table);
   }
 
-  /** Replaces lists/chats/jobs with data imported from the sheet (on takeover). */
+  /** State tables (everything except the append-only log). */
+  stateTables() { return Object.keys(this.schema).filter((t) => t !== 'log'); }
+
+  /** Replaces all state tables with data imported from the sheet (on takeover). */
   replaceAll(data) {
     this.sql.transaction(() => {
-      for (const table of ['lists', 'chats', 'jobs']) {
+      for (const table of this.stateTables()) {
         this.sql.exec(`DELETE FROM "${table}"`);
         if (data[table] && data[table].length) this.insert(table, data[table]);
       }

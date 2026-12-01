@@ -22,13 +22,21 @@ class Backend {
    * @param deps.tg       Telegram client {call, batch}
    * @param deps.secrets  {BOT_TOKEN, ADMIN_IDS}
    */
-  constructor({ db, sheets, tg, secrets, logger = console, timings = {}, sleep }) {
+  /**
+   * @param deps.tgFactory (token) → Telegram client, for publisher bots
+   * @param deps.accounts  Accounts (user-account publishers via MTProto)
+   */
+  constructor({ db, sheets, tg, secrets, logger = console, timings = {}, sleep, tgFactory, accounts, sheetsInit = {} }) {
     loadCore();
     this.CFG = coreValue('CFG');
     this.VERSION = coreValue('VERSION');
     this.db = db;
     this.sheets = sheets;
     this.tg = tg;
+    this.tgFactory = tgFactory;
+    this.pubClients = new Map();
+    this.accounts = accounts;
+    this.sheetsInit = sheetsInit;
     this.secrets = secrets;
     this.logger = logger;
     this.sleep = sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
@@ -96,8 +104,46 @@ class Backend {
       case 'checkpoint': return this.checkpoint();
       case 'getControl': return this.sheets.readControl();
       case 'handover': return this.handover(eff.to, eff.by);
+      case 'tgToken': return this.tgFor(eff.token).call(eff.method, eff.payload);
+      case 'pubBatch': return this.pubBatch(eff.pub, eff.calls);
+      case 'secret': return this.secret(eff.op, eff.key, eff.value);
+      case 'account': {
+        if (!this.accounts) throw new Error('account publishers are not configured on this server');
+        const fn = this.accounts[eff.op];
+        if (typeof fn !== 'function') throw new Error('Unknown account op: ' + eff.op);
+        return fn.call(this.accounts, eff.args);
+      }
       default: throw new Error('Unknown effect: ' + eff.t);
     }
+  }
+
+  // ------------------------------- Publishers -------------------------------
+
+  /** Secrets live only in SQLite (kv table, never mirrored to the sheet). */
+  secret(op, key, value) {
+    const k = 'secret:' + key;
+    if (op === 'get') return this.db.getKv(k);
+    if (op === 'set') { this.db.setKv(k, value); this.pubClients.delete(key); return true; }
+    if (op === 'del') { this.db.sql.prepare('DELETE FROM kv WHERE k=?').run(k); this.pubClients.delete(key); return true; }
+    throw new Error('Unknown secret op: ' + op);
+  }
+
+  tgFor(token) {
+    if (!this.tgFactory) throw new Error('publisher bots are not configured on this server');
+    return this.tgFactory(token);
+  }
+
+  async pubBatch(pub, calls) {
+    const secret = this.db.getKv('secret:' + pub.type + ':' + pub.key);
+    const fail = (d) => calls.map(() => ({ ok: false, error_code: 401, description: d }));
+    if (pub.type === 'bot') {
+      if (!secret) return fail('no token for ' + pub.key + ' on the server — remove and add the publisher again');
+      let client = this.pubClients.get(pub.key);
+      if (!client) { client = this.tgFor(secret); this.pubClients.set(pub.key, client); }
+      return client.batch(calls);
+    }
+    if (!this.accounts) return fail('account publishers are not configured on this server');
+    return this.accounts.sendBatch(pub, secret, calls);
   }
 
   /** Serial queue: every operation on data runs alone. */
@@ -167,7 +213,7 @@ class Backend {
   async activate(ctl) {
     if (this.active) return;
     await this.sheets.ensureTimeFormats().catch((e) => this.logger.error('formats: ' + e.message));
-    const data = await this.sheets.importTables();
+    const data = await this.sheets.importTables(this.db.stateTables());
     this.db.replaceAll(data);
     this.rowCounts = data.rowCounts;
     globalThis.invalidateSchedule_();
@@ -176,7 +222,7 @@ class Backend {
     this.pollAbort = new AbortController();
     this.logger.log(`activated (epoch ${ctl.epoch})`);
     await this.run(globalThis.notifyAdminsE_(`✅ <b>Server</b> is now handling the bot (v${this.VERSION}).\n` +
-      `Imported: ${data.lists.length} lists, ${data.chats.length} chats, ${data.jobs.length} jobs.`));
+      `Imported: ${data.lists.length} lists, ${data.chats.length} chats, ${data.jobs.length} jobs, ${data.publishers.length} publishers.`));
   }
 
   async deactivate(reason, notify) {
@@ -247,7 +293,8 @@ class Backend {
   }
 
   async start() {
-    await this.sheets.init();
+    const { created } = await this.sheets.init(this.sheetsInit);
+    if (created.length) this.logger.log('created sheets: ' + created.join(', '));
     this.logger.log(`tg-post-bot server v${this.VERSION}, time zone ${this.sheets.tz}`);
     this.loops = [
       this.loop(() => this.controlTick(), this.timings.controlEveryMs),
@@ -260,6 +307,7 @@ class Backend {
     this.stopped = true;
     if (this.pollAbort) this.pollAbort.abort();
     await this.enqueue(() => (this.active ? this.flush() : null)).catch((e) => this.logger.error('final flush: ' + e.message));
+    if (this.accounts) await this.accounts.close().catch(() => {});
   }
 }
 

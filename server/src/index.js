@@ -6,6 +6,8 @@
  *   GOOGLE_APPLICATION_CREDENTIALS             — path to the service account JSON key
  *   DB_PATH        (default /data/bot.sqlite)  — SQLite file
  *   TELEGRAM_API_URL (default https://api.telegram.org)
+ *   TG_API_ID, TG_API_HASH                     — from my.telegram.org, only for user-account publishers
+ *   BOT_TIMEZONE                               — optional, e.g. Europe/Kiev (sets the sheet's time zone)
  */
 const path = require('path');
 const fs = require('fs');
@@ -13,6 +15,7 @@ const { Db } = require('./db');
 const { SheetsStore, createGoogleApi } = require('./sheets');
 const { createTelegram } = require('./telegram');
 const { Backend } = require('./backend');
+const { Accounts } = require('./accounts');
 const { loadCore, coreValue } = require('./core');
 
 function required(name) {
@@ -34,8 +37,17 @@ async function main() {
   const sheets = new SheetsStore(createGoogleApi(spreadsheetId, keyFile), {
     SCHEMA: coreValue('SCHEMA'), CONTROL_SHEET: coreValue('CONTROL_SHEET'), CONTROL_KEYS: coreValue('CONTROL_KEYS'),
   });
-  const tg = createTelegram({ token, baseUrl: process.env.TELEGRAM_API_URL || undefined });
-  const backend = new Backend({ db, sheets, tg, secrets: { BOT_TOKEN: token, ADMIN_IDS: adminIds } });
+  const baseUrl = process.env.TELEGRAM_API_URL || undefined;
+  const tg = createTelegram({ token, baseUrl });
+  const accounts = new Accounts({
+    apiId: process.env.TG_API_ID, apiHash: process.env.TG_API_HASH, delayMs: coreValue('CFG').ACCOUNT_SEND_DELAY_MS,
+  });
+  const backend = new Backend({
+    db, sheets, tg, accounts,
+    tgFactory: (t) => createTelegram({ token: t, baseUrl }),
+    secrets: { BOT_TOKEN: token, ADMIN_IDS: adminIds },
+    sheetsInit: { timeZone: process.env.BOT_TIMEZONE || undefined },
+  });
 
   let stopping = false;
   const shutdown = async (sig) => {
